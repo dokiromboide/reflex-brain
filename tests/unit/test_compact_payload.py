@@ -55,3 +55,29 @@ def test_total_cap_drops_lowest_ranked_then_clips(monkeypatch):
     payload = compact_query_payload(_results(n=1, size=20000, related=0), _fmt)
     assert payload["truncated"] is True and payload["context"].endswith("…")
     assert len(json.dumps(payload, ensure_ascii=False)) <= 1500
+
+
+def test_full_detail_bypasses_all_caps(monkeypatch):
+    _clear(monkeypatch)
+    monkeypatch.setenv("REFLEX_MAX_RESULT_CHARS", "300")
+    monkeypatch.setenv("REFLEX_MAX_RESPONSE_CHARS", "1500")
+    monkeypatch.setenv("REFLEX_COMPACT_RESULTS", "1")
+    text = "".join(chr(0x41 + i % 26) for i in range(30000)) + " ñ fin"
+    item = HybridQueryResult("memory", "memory", text, "m", 1.0, .5, {"related_nodes": list(range(30))})
+    payload = compact_query_payload([item] * 3, _fmt, full=True)
+    assert payload["detail"] == "full" and "truncated" not in payload
+    assert [r["content"] for r in payload["results"]] == [text] * 3
+    assert len(payload["results"][0]["metadata"]["related_nodes"]) == 30
+
+
+async def test_query_schema_accepts_detail_and_large_top_k():
+    import jsonschema
+    from continual_brain.mcp import server as m
+    schema = {t.name: t.inputSchema for t in await m.list_tools()}["reflex_query"]
+    jsonschema.validate({"query": "x", "detail": "full", "top_k": 100}, schema)
+    for bad in ({"query": "x", "detail": "huge"}, {"query": "x", "top_k": 101}):
+        try:
+            jsonschema.validate(bad, schema)
+        except jsonschema.ValidationError:
+            continue
+        raise AssertionError(bad)

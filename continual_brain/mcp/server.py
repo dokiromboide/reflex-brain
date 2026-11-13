@@ -313,6 +313,10 @@ async def list_tools():
     apply.inputSchema["properties"]["refinement_id"]["description"] = "proposal_id returned by propose (legacy parameter name)"
     by_name["reflex_query"].inputSchema["properties"]["include_untrusted"] = {
         "type": "boolean", "default": False, "description": "Include proposed web knowledge/draft skills, explicitly labeled in metadata"}
+    by_name["reflex_query"].inputSchema["properties"]["detail"] = {
+        "type": "string", "enum": ["compact", "full"], "default": "compact",
+        "description": "compact: server size caps apply (if configured). full: complete, untruncated content "
+                       "for verifying everything agreed or continuing long documents."}
     tools.extend([
         Tool(name="reflex_remember", description="Persist an explicitly supplied episodic memory; returns its stable ID.", inputSchema={
             "type": "object", "properties": {
@@ -339,7 +343,7 @@ async def list_tools():
                 prop.setdefault("minLength", 1)
                 prop.setdefault("maxLength", 50000 if key == "query" else 1000)
             if key in ("top_k", "limit", "max_sources", "min_results_threshold"):
-                prop.update(minimum=1, maximum=1000 if key == "limit" else 50)
+                prop.update(minimum=1, maximum=1000 if key == "limit" else 100 if tool.name == "reflex_query" else 50)
             if key == "expand_depth":
                 prop.update(minimum=0, maximum=3)
             if key in ("min_confidence", "min_coverage_threshold"):
@@ -361,11 +365,14 @@ def _clip(text, limit):
     return text if not limit or len(text) <= limit else text[:max(limit - 1, 0)] + "…"
 
 
-def compact_query_payload(results, format_results):
+def compact_query_payload(results, format_results, full=False):
     """reflex_query payload. Optional size caps for token-sensitive clients (all off by default):
     REFLEX_MAX_RESULT_CHARS   - per-result content cap (ellipsis); related_nodes capped to 10.
     REFLEX_COMPACT_RESULTS=1  - omit content from "results" (it is already in "context").
-    REFLEX_MAX_RESPONSE_CHARS - total cap: drop lowest-ranked results, then clip "context"."""
+    REFLEX_MAX_RESPONSE_CHARS - total cap: drop lowest-ranked results, then clip "context".
+    full=True (reflex_query detail="full") bypasses all three: complete, untruncated results."""
+    if full:
+        return {"results": [asdict(item) for item in results], "context": format_results(results), "detail": "full"}
     per_result = _env_limit("REFLEX_MAX_RESULT_CHARS")
     total_cap = _env_limit("REFLEX_MAX_RESPONSE_CHARS")
     compact = os.getenv("REFLEX_COMPACT_RESULTS", "0") == "1"
@@ -432,7 +439,7 @@ async def dispatch(name, args):
         results = await querier.query(args["query"], top_k=args.get("top_k", 5),
             source_types=args.get("source_types"), expand_depth=args.get("expand_depth", 1),
             min_confidence=args.get("min_confidence", 0), include_untrusted=args.get("include_untrusted", False))
-        return compact_query_payload(results, querier.format_results)
+        return compact_query_payload(results, querier.format_results, full=args.get("detail") == "full")
     if name == "reflex_remember":
         memory = Memory(content=args["content"], importance=args.get("importance", .5),
                         tags=args.get("tags", []), context={**args.get("context", {}), "source": "mcp_explicit"})
