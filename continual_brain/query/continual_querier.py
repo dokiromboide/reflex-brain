@@ -18,10 +18,11 @@ _faiss = None
 EMBED_DIM = 384
 
 def get_embedder():
+    """Same process-wide model instance as the GraphRAG querier (loading it twice cost seconds and RAM)."""
     global _embedder
     if _embedder is None:
-        from sentence_transformers import SentenceTransformer
-        _embedder = SentenceTransformer(os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2"))
+        from continual_brain.query.brain_querier import get_embedder as shared_embedder
+        _embedder = shared_embedder()
     return _embedder
 
 def get_faiss():
@@ -121,10 +122,10 @@ class ContinualQuerier:
                         content = entry["content"]
                     texts.append(content)
                     ids.append([kind[:-1] if kind != "memories" else "memory", entry["id"]])
-            # Initialize native ML modules on the main thread. Importing SciPy's
-            # extension modules for the first time in a Windows worker can hang.
-            # Encoding remains off the event loop after this one-time load.
-            embedder = get_embedder() if texts else None
+            # The model loads in a worker thread. On Windows, native imports in a worker hung
+            # only while the stdio reader thread blocked on the inherited stdin handle; the MCP
+            # server now reads stdin from a private duplicate (see mcp.server._isolated_stdin).
+            embedder = await asyncio.to_thread(get_embedder) if texts else None
             def build():
                 if texts:
                     vectors = np.asarray(embedder.encode(texts, batch_size=32,
@@ -153,8 +154,7 @@ class ContinualQuerier:
         await self._ensure_index()
         if not self.faiss.index.ntotal:
             return []
-        embedder = get_embedder()
-        vector = await asyncio.to_thread(lambda: embedder.encode(query_text, normalize_embeddings=True))
+        vector = await asyncio.to_thread(lambda: get_embedder().encode(query_text, normalize_embeddings=True))
         # Filter before the final top-k, so unrelated/proposed entities cannot crowd accepted results out.
         candidates = self.faiss.search(vector, self.faiss.index.ntotal)
         results = []

@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import os
 import json
+import re
+import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+from continual_brain.query.edge_index import EdgeIndex
+
+if TYPE_CHECKING:  # numpy is imported lazily (see get_np) to keep MCP startup fast
+    import numpy as np
 
 # Lazy imports for heavy dependencies
 _nlp = None
@@ -24,12 +29,18 @@ def get_nlp():
         _nlp = spacy.load("en_core_web_sm")
     return _nlp
 
+_embedder_lock = threading.Lock()
+
+
 def get_embedder():
+    """Process-wide SentenceTransformer, shared with the continual querier (loaded once)."""
     global _embedder
     if _embedder is None:
-        from sentence_transformers import SentenceTransformer
-        model_name = os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2")
-        _embedder = SentenceTransformer(model_name)
+        with _embedder_lock:
+            if _embedder is None:
+                from sentence_transformers import SentenceTransformer
+                model_name = os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2")
+                _embedder = SentenceTransformer(model_name)
     return _embedder
 
 def get_faiss():
@@ -186,10 +197,6 @@ def node_path(nodes_dir: Path, node_id: str) -> Path:
     return nodes_dir / f"{safe}.json"
 
 
-import json
-import re
-
-
 class BrainQuerier:
     """
     GraphRAG query layer for existing Hermes Brain.
@@ -206,6 +213,7 @@ class BrainQuerier:
         self.nodes_dir = Path(nodes_dir)
         self.edges_dir = Path(edges_dir)
         self._neighbor_cache = {}
+        self.edge_index = EdgeIndex(self.edges_dir)
 
     def query(
         self,
@@ -292,7 +300,34 @@ class BrainQuerier:
         depth: int,
         visited: set | None = None
     ) -> list[tuple[str, str, str, str]]:
-        """Get neighboring nodes via edges."""
+        """Get neighboring nodes via edges (adjacency index; same order/semantics as the scan)."""
+        if visited is None:
+            visited = set()
+        if node_id in visited or depth == 0:
+            return []
+
+        visited.add(node_id)
+        neighbors = []
+
+        for neighbor_id, relation in self.edge_index.neighbors(node_id):
+            if neighbor_id and neighbor_id not in visited:
+                n_data = load_json(node_path(self.nodes_dir, neighbor_id))
+                if n_data:
+                    n_label = n_data.get("label", neighbor_id)
+                    n_type = n_data.get("type", "unknown")
+                    neighbors.append((neighbor_id, n_type, n_label, relation))
+                    # Recurse
+                    neighbors.extend(self._get_neighbors(neighbor_id, depth - 1, visited))
+
+        return neighbors
+
+    def _get_neighbors_scan(
+        self,
+        node_id: str,
+        depth: int,
+        visited: set | None = None
+    ) -> list[tuple[str, str, str, str]]:
+        """Legacy full-directory scan (reference implementation for equivalence tests; slow)."""
         if visited is None:
             visited = set()
         if node_id in visited or depth == 0:
@@ -324,6 +359,6 @@ class BrainQuerier:
                     n_type = n_data.get("type", "unknown")
                     neighbors.append((neighbor_id, n_type, n_label, relation))
                     # Recurse
-                    neighbors.extend(self._get_neighbors(neighbor_id, depth - 1, visited))
+                    neighbors.extend(self._get_neighbors_scan(neighbor_id, depth - 1, visited))
 
         return neighbors

@@ -1,10 +1,13 @@
 """Local, persistent Reflex Brain MCP server. Stdout is reserved for JSON-RPC."""
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
 import os
+import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -26,6 +29,9 @@ _refinement_engine = None
 _scheduler = None
 _initialize_lock = asyncio.Lock()
 _initialized = False
+# Guards lazy singletons: the background warm-up thread and tool calls may race.
+_singleton_lock = threading.RLock()
+_warmup = {"state": "idle", "started": None, "finished": None, "seconds": None, "error": None, "steps": {}}
 
 def data_dir():
     default = Path(os.getenv("LOCALAPPDATA", str(Path.home() / ".local" / "share"))) / "ReflexBrain" / "data"
@@ -41,7 +47,11 @@ def _get_store():
 
 def _get_querier():
     global _querier
-    if _querier is None:
+    if _querier is not None:
+        return _querier
+    with _singleton_lock:
+        if _querier is not None:
+            return _querier
         root = Path(os.getenv("REFLEX_FAISS_PATH", str(data_dir()))).expanduser()
         _querier = HybridQuerier(
             store=_get_store(),
@@ -54,6 +64,13 @@ def _get_querier():
         )
     return _querier
 
+
+class _LazyQuerier:
+    """Defers building the HybridQuerier (FAISS + 66 MB index) until the scheduler really queries."""
+
+    def __getattr__(self, name):
+        return getattr(_get_querier(), name)
+
 def _get_refinement_engine():
     global _refinement_engine
     if _refinement_engine is None:
@@ -63,7 +80,7 @@ def _get_refinement_engine():
 def _get_scheduler():
     global _scheduler
     if _scheduler is None:
-        _scheduler = ResearchScheduler(_get_store(), _get_querier(), WebResearcher(_get_store()),
+        _scheduler = ResearchScheduler(_get_store(), _LazyQuerier(), WebResearcher(_get_store()),
             state_dir=os.getenv("REFLEX_SCHEDULER_STATE", str(data_dir() / "scheduler")))
     return _scheduler
 
@@ -354,11 +371,13 @@ async def call_tool(name, arguments):
 async def dispatch(name, args):
     store = _get_store()
     if name == "reflex_query":
-        results = await _get_querier().query(args["query"], top_k=args.get("top_k", 5),
+        # The querier may still be loading in the warm-up thread: wait without blocking the loop.
+        querier = _querier or await asyncio.to_thread(_get_querier)
+        results = await querier.query(args["query"], top_k=args.get("top_k", 5),
             source_types=args.get("source_types"), expand_depth=args.get("expand_depth", 1),
             min_confidence=args.get("min_confidence", 0), include_untrusted=args.get("include_untrusted", False))
         return {"results": [asdict(item) for item in results],
-                "context": _get_querier().format_results(results)}
+                "context": querier.format_results(results)}
     if name == "reflex_remember":
         memory = Memory(content=args["content"], importance=args.get("importance", .5),
                         tags=args.get("tags", []), context={**args.get("context", {}), "source": "mcp_explicit"})
@@ -440,7 +459,8 @@ async def dispatch(name, args):
                 "counts": {key: len(values) for key, values in state.items()},
                 "revision": await store.content_revision(),
                 "indexing": "automatic on query; SQLite is authoritative",
-                "scheduler": _scheduler.get_stats() if _scheduler else {"scheduler_running": False}}
+                "scheduler": _scheduler.get_stats() if _scheduler else {"scheduler_running": False},
+                "warmup": dict(_warmup)}
     scheduler = _get_scheduler()
     if name == "reflex_scheduler_add_task":
         task = scheduler.add_task(ResearchTask(**args))
@@ -462,29 +482,184 @@ async def dispatch(name, args):
         return {"success": scheduler.remove_trigger(args["trigger_id"])}
     raise ValueError(f"Unknown tool: {name}")
 
-async def main():
+def _warm_model():
+    t = time.perf_counter()
+    from continual_brain.query.brain_querier import get_embedder
+    get_embedder().encode("warm-up")  # torch/transformers import + model weights
+    _warmup["steps"]["model_s"] = round(time.perf_counter() - t, 2)
+
+
+def _warm_indexes():
+    steps = _warmup["steps"]
+    t = time.perf_counter()
+    querier = _get_querier()  # faiss import + brain/continual vector index load
+    steps["indexes_s"] = round(time.perf_counter() - t, 2)
+    t = time.perf_counter()
+    querier.brain_querier.edge_index.ensure_fresh()
+    steps["edge_index_s"] = round(time.perf_counter() - t, 2)
+    steps["edge_index"] = dict(querier.brain_querier.edge_index.stats)
+
+
+async def warm_up():
+    """Background warm-up; on failure every component still loads lazily on first use."""
+    _warmup.update(state="running", started=time.time())
+    t0 = time.perf_counter()
+    try:
+        jobs = [asyncio.to_thread(_warm_indexes)]
+        if os.getenv("REFLEX_WARMUP_MODEL", "1") == "1":
+            jobs.append(asyncio.to_thread(_warm_model))  # CPU-bound; overlaps the I/O-bound index load
+        await asyncio.gather(*jobs)
+        t = time.perf_counter()
+        await initialize()
+        await _get_querier().continual_querier._ensure_index()
+        _warmup["steps"]["continual_index_s"] = round(time.perf_counter() - t, 2)
+        _warmup.update(state="ready")
+    except asyncio.CancelledError:
+        _warmup.update(state="cancelled")
+        raise
+    except Exception as exc:  # pragma: no cover - diagnostic only
+        logger.exception("Warm-up failed; components will load on first use")
+        _warmup.update(state="failed", error=str(exc))
+    finally:
+        _warmup.update(finished=time.time(), seconds=round(time.perf_counter() - t0, 2))
+        logger.info("Warm-up %s in %.1fs %s", _warmup["state"], _warmup["seconds"], _warmup["steps"])
+
+
+def _start_warmup():
+    if os.getenv("REFLEX_WARMUP", "1") != "1":
+        return None
+    return asyncio.get_running_loop().create_task(warm_up())
+
+
+async def _startup():
     await initialize()
     # No model download/rebuild on startup. Empty databases answer immediately.
     if os.getenv("REFLEX_SCHEDULER_ENABLED", "0") == "1":
         await _get_scheduler().start()
-    from mcp.server.stdio import stdio_server
+
+
+async def _shutdown():
+    if _scheduler:
+        await _scheduler.stop()
+        await _scheduler.web_researcher.close()
+    await _get_store().close()
+
+
+def _isolated_stdin():
+    """Read MCP messages from a private duplicate of stdin and point fd 0 at NUL (Windows).
+
+    While the stdio reader thread blocks in ReadFile on the inherited stdin pipe, native imports
+    (faiss, torch, scipy) in any other thread deadlock on Windows (reproduced: ``import faiss`` in a
+    worker never returns; with fd 0 swapped to NUL it takes 0.6 s). The old server avoided it by
+    importing torch *before* opening stdio, which cost 40-160 s of startup.
+    """
+    if os.name != "nt" or os.getenv("REFLEX_STDIN_ISOLATION", "1") != "1":
+        return None
+    import io
+    import sys
+
+    import anyio
     try:
-        async with stdio_server() as (reader, writer):
+        private = os.dup(0)
+        nul = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(nul, 0)
+        os.close(nul)
+    except OSError:
+        return None
+    sys.stdin = open(0, "r", encoding="utf-8", closefd=False)
+    return anyio.wrap_file(io.TextIOWrapper(os.fdopen(private, "rb"), encoding="utf-8", errors="replace"))
+
+
+async def main():
+    await _startup()
+    from mcp.server.stdio import stdio_server
+    warm = None
+    try:
+        async with stdio_server(stdin=_isolated_stdin()) as (reader, writer):
+            warm = _start_warmup()
             await server.run(reader, writer, server.create_initialization_options())
     finally:
-        if _scheduler:
-            await _scheduler.stop()
-            await _scheduler.web_researcher.close()
-        await _get_store().close()
+        if warm and not warm.done():
+            warm.cancel()
+        await _shutdown()
 
-def run():
+
+def build_http_app(path="/mcp", allowed_hosts=None, auth_token=None):
+    """Streamable HTTP ASGI app: one long-lived process shared by many MCP clients."""
+    import contextlib
+    import hmac
+
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from mcp.server.transport_security import TransportSecuritySettings
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts or ["127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]", "[::1]:*"],
+        allowed_origins=["http://127.0.0.1", "http://127.0.0.1:*", "http://localhost", "http://localhost:*"])
+    manager = StreamableHTTPSessionManager(app=server, security_settings=security)
+
+    async def mcp_endpoint(scope, receive, send):
+        if auth_token:
+            headers = dict(scope.get("headers") or [])
+            given = headers.get(b"authorization", b"").decode("latin-1")
+            if not hmac.compare_digest(given.encode(), f"Bearer {auth_token}".encode()):
+                await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+                return
+        await manager.handle_request(scope, receive, send)
+
+    async def health(request):
+        return JSONResponse({"ok": True, "warmup": _warmup["state"], "steps": _warmup["steps"]})
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        await _startup()
+        warm = _start_warmup()
+        try:
+            async with manager.run():
+                yield
+        finally:
+            if warm and not warm.done():
+                warm.cancel()
+            await _shutdown()
+
+    return Starlette(routes=[Route(path, endpoint=mcp_endpoint, methods=["GET", "POST", "DELETE"]),
+                             Route("/health", endpoint=health, methods=["GET"])], lifespan=lifespan)
+
+
+def run_http(host="127.0.0.1", port=8765, path="/mcp"):
+    import uvicorn
+
+    token = os.getenv("REFLEX_MCP_AUTH_TOKEN") or None
+    app = build_http_app(path=path, auth_token=token)
+    uvicorn.run(app, host=host, port=port, log_level=os.getenv("REFLEX_MCP_LOG_LEVEL", "info"),
+                access_log=False, lifespan="on")
+
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(prog="reflex-brain-mcp", description="Reflex Brain MCP server")
+    parser.add_argument("--transport", choices=["stdio", "streamable-http"],
+                        default=os.getenv("REFLEX_MCP_TRANSPORT", "stdio"))
+    parser.add_argument("--host", default=os.getenv("REFLEX_MCP_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("REFLEX_MCP_PORT", "8765")))
+    parser.add_argument("--path", default=os.getenv("REFLEX_MCP_PATH", "/mcp"))
+    args, _unknown = parser.parse_known_args(argv)  # tolerate extra launcher args
+    return args
+
+
+def run(argv=None):
     logging.basicConfig(level=logging.INFO)
-    if os.name == "nt":
-        # Native ML imports can block after Windows stdio reader threads start.
-        # Initialize the libraries before opening that stream. Model weights and
-        # the index are still loaded lazily, only for nonempty semantic queries.
+    args = _parse_args(argv)
+    if args.transport == "streamable-http":
+        run_http(args.host, args.port, args.path)
+        return
+    if os.name == "nt" and os.getenv("REFLEX_EAGER_ML_IMPORT", "0") == "1":
+        # Legacy behaviour (opt-in): import torch/transformers before opening stdio.
         from sentence_transformers import SentenceTransformer  # noqa: F401
     asyncio.run(main())
+
 
 if __name__ == "__main__":
     run()
