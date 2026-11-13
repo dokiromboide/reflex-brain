@@ -349,6 +349,62 @@ async def list_tools():
     return tools
 
 
+def _env_limit(name):
+    """Positive int from the environment; 0/unset/invalid means "no limit"."""
+    try:
+        return max(int(os.getenv(name, "0") or 0), 0)
+    except ValueError:
+        return 0
+
+
+def _clip(text, limit):
+    return text if not limit or len(text) <= limit else text[:max(limit - 1, 0)] + "…"
+
+
+def compact_query_payload(results, format_results):
+    """reflex_query payload. Optional size caps for token-sensitive clients (all off by default):
+    REFLEX_MAX_RESULT_CHARS   - per-result content cap (ellipsis); related_nodes capped to 10.
+    REFLEX_COMPACT_RESULTS=1  - omit content from "results" (it is already in "context").
+    REFLEX_MAX_RESPONSE_CHARS - total cap: drop lowest-ranked results, then clip "context"."""
+    per_result = _env_limit("REFLEX_MAX_RESULT_CHARS")
+    total_cap = _env_limit("REFLEX_MAX_RESPONSE_CHARS")
+    compact = os.getenv("REFLEX_COMPACT_RESULTS", "0") == "1"
+    if not (per_result or total_cap or compact):
+        return {"results": [asdict(item) for item in results], "context": format_results(results)}
+    if per_result:
+        clipped = []
+        for item in results:
+            meta = dict(item.metadata or {})
+            related = meta.get("related_nodes")
+            if isinstance(related, list) and len(related) > 10:
+                meta["related_nodes"], meta["related_nodes_total"] = related[:10], len(related)
+            clipped.append(type(item)(**{**asdict(item), "content": _clip(item.content, per_result),
+                                         "metadata": meta}))
+        results = clipped
+    truncated = False
+    while True:
+        rows = [asdict(item) for item in results]
+        if compact:
+            for row in rows:
+                row.pop("content", None)
+        payload = {"results": rows, "context": format_results(results)}
+        if truncated:
+            payload["truncated"] = True
+        if not total_cap or len(json.dumps(payload, ensure_ascii=False)) <= total_cap:
+            return payload
+        if len(results) > 1:
+            results, truncated = results[:-1], True
+            continue
+        # A single result is still too big: split the budget between its content and the context.
+        payload["truncated"] = True
+        budget = max(total_cap // 2 - 200, 200)
+        for row in rows:
+            if "content" in row:
+                row["content"] = _clip(row["content"], budget)
+        payload["context"] = _clip(payload["context"], budget)
+        return payload
+
+
 def response(value, error=False):
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
                           isError=error)
@@ -376,8 +432,7 @@ async def dispatch(name, args):
         results = await querier.query(args["query"], top_k=args.get("top_k", 5),
             source_types=args.get("source_types"), expand_depth=args.get("expand_depth", 1),
             min_confidence=args.get("min_confidence", 0), include_untrusted=args.get("include_untrusted", False))
-        return {"results": [asdict(item) for item in results],
-                "context": querier.format_results(results)}
+        return compact_query_payload(results, querier.format_results)
     if name == "reflex_remember":
         memory = Memory(content=args["content"], importance=args.get("importance", .5),
                         tags=args.get("tags", []), context={**args.get("context", {}), "source": "mcp_explicit"})
