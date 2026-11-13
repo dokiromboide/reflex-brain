@@ -99,8 +99,7 @@ class EdgeIndex:
         try:
             with open(self.index_path, encoding="utf-8") as handle:
                 data = json.load(handle)
-            if (data.get("version") != INDEX_VERSION
-                    or os.path.normcase(str(data.get("edges_dir"))) != os.path.normcase(str(self.edges_dir.resolve()))):
+            if data.get("version") != INDEX_VERSION:
                 return False
             order = data["order"]
             files = data["files"]
@@ -109,9 +108,12 @@ class EdgeIndex:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return False
         self._order, self._files = order, files
-        if data.get("dir_mtime_ns") != current_mtime:
-            # Directory changed since the sidecar was written: reuse parsed rows, re-list.
+        same_dir = os.path.normcase(str(data.get("edges_dir"))) == os.path.normcase(str(self.edges_dir.resolve()))
+        if not same_dir or data.get("dir_mtime_ns") != current_mtime:
+            # Directory changed (or the data dir was copied/moved): re-list it and re-parse only
+            # files whose (mtime_ns, size) differ from the cached rows.
             self._refresh(current_mtime)
+            self.stats["loaded_from_disk"] = True
             return True
         self._dir_mtime_ns = current_mtime
         self._adjacency = self._build_adjacency()
@@ -154,7 +156,7 @@ class EdgeIndex:
         self._adjacency = self._build_adjacency()
         self.stats["parsed_files"] += parsed
         self.stats["rebuilds"] += 1
-        if parsed or not self.index_path.exists():
+        if current_mtime is not None and (parsed or not self.index_path.exists()):
             self._save()
 
     def _build_adjacency(self) -> dict[Any, list[tuple[Any, Any]]]:

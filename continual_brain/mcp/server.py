@@ -601,7 +601,11 @@ def build_http_app(path="/mcp", allowed_hosts=None, auth_token=None):
         allowed_origins=["http://127.0.0.1", "http://127.0.0.1:*", "http://localhost", "http://localhost:*"])
     manager = StreamableHTTPSessionManager(app=server, security_settings=security)
 
-    async def mcp_endpoint(scope, receive, send):
+    class _MCPEndpoint:  # a class instance, so Starlette's Route treats it as a raw ASGI app
+        async def __call__(self, scope, receive, send):
+            await mcp_asgi(scope, receive, send)
+
+    async def mcp_asgi(scope, receive, send):
         if auth_token:
             headers = dict(scope.get("headers") or [])
             given = headers.get(b"authorization", b"").decode("latin-1")
@@ -625,7 +629,7 @@ def build_http_app(path="/mcp", allowed_hosts=None, auth_token=None):
                 warm.cancel()
             await _shutdown()
 
-    return Starlette(routes=[Route(path, endpoint=mcp_endpoint, methods=["GET", "POST", "DELETE"]),
+    return Starlette(routes=[Route(path, endpoint=_MCPEndpoint(), methods=["GET", "POST", "DELETE"]),
                              Route("/health", endpoint=health, methods=["GET"])], lifespan=lifespan)
 
 

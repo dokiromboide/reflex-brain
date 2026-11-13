@@ -116,3 +116,15 @@ def test_non_object_edge_files_are_skipped(tmp_path):
     expected = q._get_neighbors_scan("n1", 1)
     _write(edges / "list.json", "[1, 2]")
     assert q._get_neighbors("n1", 1) == expected
+
+
+def test_copied_data_dir_reuses_sidecar_without_reparsing(tmp_path):
+    import shutil
+    ids, nodes, edges = _graph(tmp_path / "a" if (tmp_path / "a").mkdir() is None else None, n_edges=40)
+    original = EdgeIndex(edges)
+    expected = {i: original.neighbors(i) for i in ids}
+    target = tmp_path / "b"
+    shutil.copytree(tmp_path / "a", target)  # copy2 keeps file mtimes, like robocopy
+    moved = EdgeIndex(target / "edges")
+    assert {i: moved.neighbors(i) for i in ids} == expected
+    assert moved.stats["parsed_files"] == 0 and moved.stats["loaded_from_disk"]
