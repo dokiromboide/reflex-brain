@@ -70,8 +70,9 @@ class EdgeIndex:
         self.stats = {"loaded_from_disk": False, "parsed_files": 0, "rebuilds": 0}
 
     # ------------------------------------------------------------------ public
-    def neighbors(self, node_id: Any) -> list[tuple[Any, Any]]:
-        self.ensure_fresh()
+    def neighbors(self, node_id: Any, check: bool = True) -> list[tuple[Any, Any]]:
+        if check or self._adjacency is None:
+            self.ensure_fresh()
         adjacency = self._adjacency or {}
         if not _hashable(node_id):
             return []
