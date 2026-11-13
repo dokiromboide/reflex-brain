@@ -83,6 +83,25 @@ El daemon de importación Hermes y sus checkpoints no son necesarios para este
 MCP y no se habilitan con esta instalación. Sus problemas pendientes y el
 roadmap de aprendizaje continuo no quedan resueltos por esta entrega.
 
+## Arranque rápido y proceso único
+
+- El servidor ya no importa torch antes de abrir stdio: `initialize` y `list_tools`
+  responden en segundos y un hilo de calentamiento carga FAISS, el índice de aristas
+  y el modelo. `reflex_status.warmup` muestra su estado. `REFLEX_WARMUP=0` lo
+  desactiva; `REFLEX_EAGER_ML_IMPORT=1` restaura la importación previa.
+- En Windows, el servidor lee stdin desde un duplicado privado y apunta el fd 0 a
+  `NUL`; sin eso, las importaciones nativas en hilos se bloquean
+  (`REFLEX_STDIN_ISOLATION=0` lo desactiva).
+- La expansión del grafo usa `brain/edge_index.json`, creado a partir de los JSON de
+  aristas y actualizado de forma incremental cuando cambia el directorio de aristas.
+  Para precalcularlo: `python -m continual_brain.query.edge_index <data>/brain/edges`.
+  Variables: `REFLEX_BRAIN_EDGE_INDEX` (ruta) y `REFLEX_BRAIN_EDGE_INDEX_PERSIST=0`
+  (solo en memoria).
+- Proceso único para varios clientes:
+  `python -m continual_brain.mcp.server --transport streamable-http --host 127.0.0.1 --port 8765`
+  expone `http://127.0.0.1:8765/mcp` y `/health`. Valida los encabezados Host y Origin
+  (solo localhost). `REFLEX_MCP_AUTH_TOKEN` exige `Authorization: Bearer <token>`.
+
 ## Validación
 
 Ejecutar `pytest tests` desde un directorio temporal: algunas pruebas históricas

@@ -36,6 +36,7 @@ continual.db
 
 # FAISS / Pickle
 *.faiss
+edge_index.json
 *.pkl
 
 # Brain data
