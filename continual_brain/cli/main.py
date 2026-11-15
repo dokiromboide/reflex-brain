@@ -573,5 +573,69 @@ def scheduler_stats(
     console.print(table)
 
 
+# Topic cluster sub-commands
+topics_app = typer.Typer(help="Topic clusters (brain/clusters.json) used by reflex_topic")
+app.add_typer(topics_app, name="topics")
+
+
+def _default_data_dir() -> str:
+    import os
+    from pathlib import Path
+    default = Path(os.getenv("LOCALAPPDATA", str(Path.home() / ".local" / "share"))) / "ReflexBrain" / "data"
+    return os.getenv("REFLEX_DATA_DIR", str(default))
+
+
+@topics_app.command("build")
+def topics_build(
+    data_dir: str = typer.Option(None, "--data-dir", help="Data dir (default REFLEX_DATA_DIR)"),
+    out: str = typer.Option(None, "--out", help="Sidecar path (default <data-dir>/brain/clusters.json)"),
+    labels: str = typer.Option("keywords", "--labels", help="keywords | gemini"),
+    env_file: str = typer.Option(None, "--env-file", help=".env holding GEMINI_API_KEY (only for --labels gemini)"),
+    apply_db: bool = typer.Option(False, "--apply-db", help="Also write lessons/memories cluster_id into continual.db"),
+):
+    """Recluster every node/lesson/memory and write the topic sidecar (node files are not modified)."""
+    import json as _json
+    from continual_brain.topics.build import run_build
+    result = run_build(data_dir or _default_data_dir(), out=out, labeler=labels, env_file=env_file,
+                       apply_db=apply_db, log=lambda m: console.print(f"[dim]{m}[/dim]"))
+    console.print_json(_json.dumps(result, ensure_ascii=False))
+
+
+@topics_app.command("list")
+def topics_list(data_dir: str = typer.Option(None, "--data-dir")):
+    """Show topics (parents, sub-topics, facets) with item counts."""
+    from pathlib import Path
+    from continual_brain.topics.index import TopicIndex, default_path
+    index = TopicIndex(default_path(Path(data_dir or _default_data_dir())))
+    if not index.available:
+        console.print("[yellow]No topic sidecar. Run: reflex-brain topics build[/yellow]")
+        raise typer.Exit(1)
+    table = Table(title=f"Topics ({index.data.get('built_at')})")
+    for col in ("id", "label", "graph", "lessons", "conversations"):
+        table.add_column(col)
+    for row in index.topics(include_conversations=True):
+        c = row["counts"]
+        table.add_row(row["id"], row["label"], str(c.get("graph", 0)), str(c.get("lessons", 0)), str(c.get("conversations", 0)))
+        for kid in row.get("children", []):
+            k = kid["counts"]
+            table.add_row("  " + kid["id"], "  " + kid["label"], str(k.get("graph", 0)), str(k.get("lessons", 0)),
+                          str(k.get("conversations", 0)))
+    console.print(table)
+
+
+@topics_app.command("show")
+def topics_show(topic: str, data_dir: str = typer.Option(None, "--data-dir")):
+    """Resolve a topic and print the clusters it maps to (labels/keywords only, no embedding model)."""
+    import json as _json
+    from pathlib import Path
+    from continual_brain.topics.index import TopicIndex, default_path
+    index = TopicIndex(default_path(Path(data_dir or _default_data_dir())))
+    if not index.available:
+        raise typer.Exit(1)
+    res = index.resolve(topic)
+    res["counts"] = index.tier_counts(res)
+    console.print_json(_json.dumps(res, ensure_ascii=False))
+
+
 if __name__ == "__main__":
     app()

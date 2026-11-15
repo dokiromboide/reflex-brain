@@ -102,6 +102,24 @@ roadmap de aprendizaje continuo no quedan resueltos por esta entrega.
   expone `http://127.0.0.1:8765/mcp` y `/health`. Valida los encabezados Host y Origin
   (solo localhost). `REFLEX_MCP_AUTH_TOKEN` exige `Authorization: Bearer <token>`.
 
+## Temas (clusters) y "tráeme todo lo de X"
+
+- `reflex-brain topics build --data-dir <data> [--labels gemini --env-file <.env>] [--apply-db]`
+  agrupa todos los nodos, lecciones y memorias y escribe `brain/clusters.json` (no
+  modifica los JSON de nodos). Método: grafo k-NN de los vectores FAISS + aristas
+  tipadas entre nodos curados, Louvain en dos niveles (tema padre / sub-tema);
+  conversaciones por voto de vecinos curados, entidades por propagación sobre
+  `MENTIONS`, fragmentos `pref_` y salidas de herramientas al cluster `ruido`.
+  `--apply-db` escribe `cluster_id` en lessons/memories. `topics list` y
+  `topics show <tema>` inspeccionan el resultado.
+- `reflex_topic` resuelve un tema (etiqueta, id `p01`/`c012`/`f_errores` o texto libre)
+  a sus clusters y devuelve TODOS los miembros, paginados (`next_page`), sin
+  duplicados y ordenados por tipo. `reflex_topics` lista los nombres.
+- Elementos nuevos: `reflex_remember` y las lecciones aplicadas reciben el centroide
+  más cercano al escribirse (`REFLEX_TOPIC_ASSIGN_ON_WRITE=0` lo desactiva); nodos
+  nuevos del grafo se asignan al vuelo. Sin `clusters.json` todo funciona como antes
+  y `reflex_topic` indica cómo construirlo. `REFLEX_TOPIC_INDEX` cambia la ruta.
+
 ## Validación
 
 Ejecutar `pytest tests` desde un directorio temporal: algunas pruebas históricas

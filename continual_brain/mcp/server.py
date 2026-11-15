@@ -21,6 +21,7 @@ from continual_brain.core.store import SQLiteStore
 from continual_brain.query.hybrid_querier import HybridQuerier
 from continual_brain.core.research_scheduler import ResearchScheduler, ResearchTask, ResearchTrigger
 from continual_brain.core.web_researcher import WebResearcher
+from continual_brain.topics import service as topic_service
 
 logger = logging.getLogger(__name__)
 _store = None
@@ -330,6 +331,28 @@ async def list_tools():
             "type": "object", "properties": {"refinement_id": {"type": "string", "minLength": 1}}, "required": ["refinement_id"]}),
         Tool(name="reflex_status", description="Inspect version, memory counts, indexing and scheduler state without loading an embedding model.", inputSchema={
             "type": "object", "properties": {}}),
+        Tool(name="reflex_topic", description=(
+            "Return EVERYTHING stored about a topic (\"tráeme todo lo de X\"): resolves the topic to its "
+            "clusters (label, id or free text; parent topics include their sub-topics) and lists ALL members, "
+            "de-duplicated and ordered by type/importance, with total counts and a per-cluster breakdown. "
+            "Paginated: call again with page=next_page until next_page is null. detail=full returns complete "
+            "content. For specific questions use reflex_query."), inputSchema={
+            "type": "object", "properties": {
+                "topic": {"type": "string", "description": "Topic label (see reflex_topics), cluster id or free text"},
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "offset": {"type": "integer", "minimum": 0, "description": "Exact item offset (use next_offset when a compact page was cut)"},
+                "include": {"type": "array", "items": {"type": "string", "enum": list(topic_service.SOURCES)},
+                            "description": "Sources (default graph, lessons, memories). conversations/entities = raw transcripts and NER mentions"},
+                "detail": {"type": "string", "enum": ["compact", "full"], "default": "compact",
+                           "description": "compact: titles + short snippets under the server size caps. full: complete content"},
+                "clusters": {"type": "array", "items": {"type": "string"}, "maxItems": 100,
+                             "description": "Explicit cluster ids (overrides topic resolution)"},
+                "include_untrusted": {"type": "boolean", "default": False}},
+            "required": ["topic"]}),
+        Tool(name="reflex_topics", description="List topic names (parents with sub-topics, type facets such as "
+             "errores/preferencias) and their item counts, to pick a value for reflex_topic.", inputSchema={
+            "type": "object", "properties": {"include_conversations": {"type": "boolean", "default": False}}}),
         Tool(name="reflex_scheduler_list_triggers", description="List research triggers and their IDs.", inputSchema={
             "type": "object", "properties": {}}),
         Tool(name="reflex_scheduler_remove_trigger", description="Remove a research trigger by ID.", inputSchema={
@@ -443,8 +466,16 @@ async def dispatch(name, args):
     if name == "reflex_remember":
         memory = Memory(content=args["content"], importance=args.get("importance", .5),
                         tags=args.get("tags", []), context={**args.get("context", {}), "source": "mcp_explicit"})
+        try:  # cluster on write (nearest topic centroid); never blocks remembering
+            memory.cluster_id, _ = await topic_service.assign_cluster(topic_service.get_index(data_dir()), memory.content)
+        except Exception:
+            logger.warning("Topic assignment on write failed", exc_info=True)
         await store.upsert_memory(memory)
         return {"memory_id": memory.id, "memory": memory.to_dict()}
+    if name == "reflex_topic":
+        return await topic_service.topic_payload(args, topic_service.get_index(data_dir()), store, _querier)
+    if name == "reflex_topics":
+        return topic_service.topics_payload(topic_service.get_index(data_dir()), args.get("include_conversations", False))
     if name == "reflex_propose_lesson":
         engine = _get_refinement_engine()
         if "content" in args:
@@ -475,6 +506,7 @@ async def dispatch(name, args):
             approved=args.get("approved", False), proposed_by="mcp")
         if not ok:
             raise ValueError("Not approved: set approved=true after review, or meet the automatic evidence policy")
+        await _assign_lesson_cluster(store, ref_id)
         return {"success": True, "refinement_id": ref_id}
     if name == "reflex_rollback":
         if not await _get_refinement_engine().rollback(args["refinement_id"]):
@@ -522,7 +554,8 @@ async def dispatch(name, args):
                 "revision": await store.content_revision(),
                 "indexing": "automatic on query; SQLite is authoritative",
                 "scheduler": _scheduler.get_stats() if _scheduler else {"scheduler_running": False},
-                "warmup": dict(_warmup)}
+                "warmup": dict(_warmup),
+                "topics": topic_service.status_summary(topic_service.get_index(data_dir()))}
     scheduler = _get_scheduler()
     if name == "reflex_scheduler_add_task":
         task = scheduler.add_task(ResearchTask(**args))
@@ -544,6 +577,23 @@ async def dispatch(name, args):
         return {"success": scheduler.remove_trigger(args["trigger_id"])}
     raise ValueError(f"Unknown tool: {name}")
 
+async def _assign_lesson_cluster(store, refinement_id):
+    """Give a newly applied lesson its topic cluster (nearest centroid) if it has none."""
+    try:
+        refinement = await store.get_refinement(refinement_id)
+        if not refinement or refinement.target_type != "lesson":
+            return
+        lesson = await store.get_lesson(refinement.target_id)
+        if lesson and not lesson.cluster_id:
+            cid, _ = await topic_service.assign_cluster(topic_service.get_index(data_dir()),
+                                                        lesson.title + "\n" + lesson.content)
+            if cid:
+                lesson.cluster_id = cid
+                await store.upsert_lesson(lesson)
+    except Exception:
+        logger.warning("Topic assignment for applied lesson failed", exc_info=True)
+
+
 def _warm_model():
     t = time.perf_counter()
     from continual_brain.query.brain_querier import get_embedder
@@ -560,6 +610,9 @@ def _warm_indexes():
     querier.brain_querier.edge_index.ensure_fresh()
     steps["edge_index_s"] = round(time.perf_counter() - t, 2)
     steps["edge_index"] = dict(querier.brain_querier.edge_index.stats)
+    t = time.perf_counter()
+    steps["topics"] = topic_service.get_index(data_dir()).available
+    steps["topics_s"] = round(time.perf_counter() - t, 2)
 
 
 async def warm_up():
