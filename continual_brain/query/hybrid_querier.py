@@ -160,8 +160,8 @@ class HybridQuerier:
 
         if self.brain_faiss.index.ntotal == 0:
             return []
-        embedder = get_embedder()
-        query_emb = await asyncio.to_thread(lambda: embedder.encode(query_text))
+        # Model load + encode off the event loop: the first query must not freeze the MCP session.
+        query_emb = await asyncio.to_thread(lambda: get_embedder().encode(query_text))
         candidates = self.brain_faiss.search(query_emb, top_k * 3)
 
         results = []
@@ -188,7 +188,7 @@ class HybridQuerier:
                 "combined_score": combined,
                 "confidence": max(0.0, min(1.0, data.get("confidence", 0.5))),
                 "metadata": {
-                    "related_nodes": self.brain_querier._get_neighbors(node_id, expand_depth) if expand_depth else [],
+                    "related_nodes": [],  # filled below, only for the results that are kept
                     "node_id": node_id,
                     "semantic_label": data.get("semantic_label"),
                     "community": data.get("community"),
@@ -197,7 +197,16 @@ class HybridQuerier:
             })
 
         results.sort(key=lambda x: x["combined_score"], reverse=True)
-        return results[:top_k]
+        results = results[:top_k]
+        if expand_depth:
+            # Each expansion uses a fresh visited set, so expanding only the kept results
+            # yields exactly the same related_nodes as expanding every candidate.
+            def expand():
+                for item in results:
+                    item["metadata"]["related_nodes"] = self.brain_querier._get_neighbors(
+                        item["metadata"]["node_id"], expand_depth)
+            await asyncio.to_thread(expand)
+        return results
 
     def _extract_content(self, entity, entity_type: str) -> str:
         if entity_type == "lesson":

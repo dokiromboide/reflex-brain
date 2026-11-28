@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import os
 import json
+import re
+import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+from continual_brain.query.edge_index import EdgeIndex
+
+if TYPE_CHECKING:  # numpy is imported lazily (see get_np) to keep MCP startup fast
+    import numpy as np
 
 # Lazy imports for heavy dependencies
 _nlp = None
@@ -24,12 +29,18 @@ def get_nlp():
         _nlp = spacy.load("en_core_web_sm")
     return _nlp
 
+_embedder_lock = threading.Lock()
+
+
 def get_embedder():
+    """Process-wide SentenceTransformer, shared with the continual querier (loaded once)."""
     global _embedder
     if _embedder is None:
-        from sentence_transformers import SentenceTransformer
-        model_name = os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2")
-        _embedder = SentenceTransformer(model_name)
+        with _embedder_lock:
+            if _embedder is None:
+                from sentence_transformers import SentenceTransformer
+                model_name = os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2")
+                _embedder = SentenceTransformer(model_name)
     return _embedder
 
 def get_faiss():
@@ -186,10 +197,6 @@ def node_path(nodes_dir: Path, node_id: str) -> Path:
     return nodes_dir / f"{safe}.json"
 
 
-import json
-import re
-
-
 class BrainQuerier:
     """
     GraphRAG query layer for existing Hermes Brain.
@@ -206,6 +213,7 @@ class BrainQuerier:
         self.nodes_dir = Path(nodes_dir)
         self.edges_dir = Path(edges_dir)
         self._neighbor_cache = {}
+        self.edge_index = EdgeIndex(self.edges_dir)
 
     def query(
         self,
@@ -292,7 +300,66 @@ class BrainQuerier:
         depth: int,
         visited: set | None = None
     ) -> list[tuple[str, str, str, str]]:
-        """Get neighboring nodes via edges."""
+        """Get neighboring nodes via edges (adjacency index; same order/semantics as the scan)."""
+        if visited is None:
+            visited = set()
+            if depth != 0 and node_id not in visited:
+                # Freshness checks once per expansion, not once per recursive step.
+                self.edge_index.ensure_fresh()
+                self._check_node_cache()
+        if node_id in visited or depth == 0:
+            return []
+
+        visited.add(node_id)
+        neighbors = []
+
+        for neighbor_id, relation in self.edge_index.neighbors(node_id, check=False):
+            if neighbor_id and neighbor_id not in visited:
+                info = self._node_info(neighbor_id)
+                if info is not None:
+                    n_type, n_label = info
+                    neighbors.append((neighbor_id, n_type, n_label, relation))
+                    # Recurse
+                    neighbors.extend(self._get_neighbors(neighbor_id, depth - 1, visited))
+
+        return neighbors
+
+    def _check_node_cache(self) -> None:
+        """Drop cached node labels when the nodes directory changed (daemon writes tmp+replace)."""
+        try:
+            mtime = os.stat(self.nodes_dir).st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime is None or mtime != getattr(self, "_node_cache_mtime", None):
+            self._node_cache = {}
+            self._node_cache_mtime = mtime
+
+    def _node_info(self, node_id):
+        """(type, label) of a node file, or None when the legacy code would skip it."""
+        cache = getattr(self, "_node_cache", None)
+        if cache is None or self._node_cache_mtime is None:
+            cache = None
+        else:
+            try:
+                return cache[node_id]
+            except (KeyError, TypeError):
+                pass
+        n_data = load_json(node_path(self.nodes_dir, node_id))
+        info = (n_data.get("type", "unknown"), n_data.get("label", node_id)) if n_data else None
+        if cache is not None:
+            try:
+                cache[node_id] = info
+            except TypeError:
+                pass
+        return info
+
+    def _get_neighbors_scan(
+        self,
+        node_id: str,
+        depth: int,
+        visited: set | None = None
+    ) -> list[tuple[str, str, str, str]]:
+        """Legacy full-directory scan (reference implementation for equivalence tests; slow)."""
         if visited is None:
             visited = set()
         if node_id in visited or depth == 0:
@@ -324,6 +391,6 @@ class BrainQuerier:
                     n_type = n_data.get("type", "unknown")
                     neighbors.append((neighbor_id, n_type, n_label, relation))
                     # Recurse
-                    neighbors.extend(self._get_neighbors(neighbor_id, depth - 1, visited))
+                    neighbors.extend(self._get_neighbors_scan(neighbor_id, depth - 1, visited))
 
         return neighbors

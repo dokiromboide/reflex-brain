@@ -36,9 +36,12 @@ continual.db
 
 # FAISS / Pickle
 *.faiss
+edge_index.json
 *.pkl
 
-# Brain data
+# Brain data (topic sidecar holds node ids + text snippets: never commit)
+clusters.json
+.clusters.*.tmp
 brain/
 continual_brain/__pycache__/
 
