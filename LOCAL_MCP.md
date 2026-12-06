@@ -16,7 +16,9 @@ uv pip install --python "$env:LOCALAPPDATA\ReflexBrain\runtime\Scripts\python.ex
 codex mcp add reflex-brain --env "REFLEX_DATA_DIR=$env:LOCALAPPDATA\ReflexBrain\data" --env "REFLEX_SCHEDULER_ENABLED=1" --env "PYTHONUTF8=1" -- "$env:LOCALAPPDATA\ReflexBrain\runtime\Scripts\python.exe" -m continual_brain.mcp.server
 ```
 
-El modelo predeterminado es `all-MiniLM-L6-v2`. Para funcionar sin conexión,
+El modelo predeterminado es `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
+(multilingüe, 384 dimensiones). Al cambiar de modelo hay que ejecutar
+`reflex-brain graph sync-index --rebuild` y `reflex-brain topics build` (ver README). Para funcionar sin conexión,
 descargarlo previamente y configurar `REFLEX_EMBED_MODEL` con la ruta absoluta
 del modelo. En Windows las bibliotecas de aprendizaje automático se importan
 antes de abrir stdio, para evitar un bloqueo observado al cargar extensiones

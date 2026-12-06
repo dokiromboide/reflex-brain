@@ -65,6 +65,11 @@ DEFAULTS = {
 }
 
 
+def _embed_model_id() -> str:
+    from continual_brain.query.brain_querier import embed_model_id
+    return embed_model_id()
+
+
 def _np():
     import numpy as np
     return np
@@ -520,7 +525,7 @@ def build_clusters(inputs: dict, params: dict | None = None, labeler: GeminiLabe
     return {
         "version": SIDECAR_VERSION,
         "built_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "embed_model": os.path.basename(os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2").rstrip("/\\")),
+        "embed_model": _embed_model_id(),
         "method": {"name": "louvain-knn+edges/2-level", "params": p, "labeler": "gemini" if labeler else "keywords"},
         "quality": quality,
         "faiss_ntotal": len(ids),

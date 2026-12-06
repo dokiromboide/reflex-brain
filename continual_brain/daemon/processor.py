@@ -71,18 +71,19 @@ BATCH_SIZE = 32
 SAVE_INTERVAL = 100  # FAISS save every N additions
 
 # Directories
-BRAIN_DIR = Path(os.getenv("REFLEX_FAISS_PATH", ".")) / "brain"
+def _data_root() -> Path:
+    """Same root the MCP server reads from: REFLEX_FAISS_PATH, else REFLEX_DATA_DIR, else the default."""
+    default = Path(os.getenv("LOCALAPPDATA", str(Path.home() / ".local" / "share"))) / "ReflexBrain" / "data"
+    return Path(os.getenv("REFLEX_FAISS_PATH") or os.getenv("REFLEX_DATA_DIR") or default).expanduser()
+
+
+BRAIN_DIR = _data_root() / "brain"
 NODES_DIR = BRAIN_DIR / "nodes"
 EDGES_DIR = BRAIN_DIR / "edges"
 BRAIN_INDEX = BRAIN_DIR / "brain_index.faiss"
-BRAIN_NODES_MAP = BRAIN_DIR / "brain_nodes_map.pkl"
-CONTINUAL_INDEX = BRAIN_DIR / "continual_index.faiss"
-CONTINUAL_MAP = BRAIN_DIR / "continual_nodes_map.pkl"
+BRAIN_NODES_MAP = BRAIN_DIR / "brain_nodes_map.json"  # JSON: the querier never loads pickle maps
 DAEMON_STATE_FILE = BRAIN_DIR / "daemon_state.json"
 
-# Ensure directories exist
-NODES_DIR.mkdir(parents=True, exist_ok=True)
-EDGES_DIR.mkdir(parents=True, exist_ok=True)
 
 
 @dataclass
@@ -165,8 +166,8 @@ class BatchEmbedder:
             return
 
         texts = [t for t, _ in self._pending]
-        embedder = get_sentence_transformers()(os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2"))
-        embeddings = embedder.encode(texts, batch_size=len(texts), show_progress_bar=False)
+        from continual_brain.query.brain_querier import get_embedder  # shared, loaded once, normalised
+        embeddings = get_embedder().encode(texts, batch_size=len(texts), show_progress_bar=False)
 
         for (_, idx), emb in zip(self._pending, embeddings):
             self._completed.append((idx, emb))
@@ -194,9 +195,16 @@ class FAISSManager:
     def _load(self):
         if self.index_path.exists():
             self.index = get_faiss().read_index(str(self.index_path))
-            import pickle
-            with open(self.map_path, "rb") as f:
-                self.id_map = pickle.load(f)
+            import json
+            with open(self.map_path, encoding="utf-8") as f:
+                self.id_map = json.load(f)
+            if not isinstance(self.id_map, list) or len(self.id_map) != self.index.ntotal:
+                raise ValueError(f"{self.map_path} does not match {self.index_path}; "
+                                 "run `reflex-brain graph sync-index` or rebuild the index")
+            from continual_brain.graph.fill import index_model_problem
+            problem = index_model_problem(self.index_path, self.index.ntotal)
+            if problem:  # never append vectors of another model to this index
+                raise ValueError(problem)
             logger.info(f"Loaded FAISS index: {self.index.ntotal} vectors")
         else:
             self.index = get_faiss().IndexFlatIP(EMBED_DIM)
@@ -204,18 +212,14 @@ class FAISSManager:
             logger.info("Created new FAISS index")
 
     def save(self):
-        get_faiss().write_index(self.index, str(self.index_path))
-        import pickle
-        with open(self.map_path, "wb") as f:
-            pickle.dump(self.id_map, f)
+        """Merge with what other processes (MCP server, CLI) saved meanwhile, then write atomically."""
+        from continual_brain.graph.fill import BrainPaths, merge_and_save
+        merge_and_save(self, BrainPaths(Path(self.index_path).parent), Path(self.index_path), Path(self.map_path))
 
     def add(self, node_id: str, embedding):
-        faiss_id = self.index.ntotal
-        self.index.add(get_faiss().array(embedding).reshape(1, -1).astype(get_faiss().float32))
-        if isinstance(self.id_map, list):
-            self.id_map.append(node_id)
-        else:
-            self.id_map[faiss_id] = node_id
+        import numpy as np
+        self.index.add(np.asarray(embedding, dtype=np.float32).reshape(1, -1))
+        self.id_map.append(node_id)
         self._pending_adds += 1
         if self._pending_adds >= SAVE_INTERVAL:
             self.save()
@@ -229,16 +233,11 @@ class FAISSManager:
     def search(self, query_embedding, top_k: int = 5):
         if self.index.ntotal == 0:
             return []
-        scores, indices = self.index.search(
-            get_faiss().array(query_embedding).reshape(1, -1).astype(get_faiss().float32),
-            top_k
-        )
+        import numpy as np
+        scores, indices = self.index.search(np.asarray(query_embedding, dtype=np.float32).reshape(1, -1), top_k)
         results = []
         for score, idx in zip(scores[0], indices[0]):
-            if isinstance(self.id_map, list):
-                if 0 <= idx < len(self.id_map):
-                    results.append((self.id_map[idx], float(score)))
-            elif idx in self.id_map:
+            if 0 <= idx < len(self.id_map):
                 results.append((self.id_map[idx], float(score)))
         return results
 
@@ -282,7 +281,6 @@ class EntityExtractor:
     CUSTOM_PATTERNS = [
         (r'\b(?:DIAN|IVA|RUT|NIT|factura\s+electr[oó]nica)\b', 'TAX_CONCEPT'),
         (r'\b(?:Hermes|MCP|Brain|GraphRAG|FAISS|Louvain)\b', 'TECH_STACK'),
-        (r'\b(?:Tecnosfera|Avena\s+Cubana|Pop)\b', 'BRAND'),
         (r'\b(?:Workana|Upwork|Freelancer|Fiverr)\b', 'PLATFORM'),
         (r'\b(?:Kimi\s*K?3|GLM-?5\.?2|Nemotron|DeepSeek|Qwen)\b', 'MODEL'),
         (r'\b(?:vLLM|SGLang|TokenSpeed|OpenInterpreter|Prime\s+Agent)\b', 'TOOL'),
@@ -321,7 +319,9 @@ class EntityExtractor:
             })
 
         # Custom regex patterns
-        for pattern, label in self.CUSTOM_PATTERNS:
+        from continual_brain.core.evidence import brand_pattern
+        brands = [(b, 'BRAND') for b in brand_pattern()]
+        for pattern, label in self.CUSTOM_PATTERNS + brands:
             for match in re.finditer(pattern, text, re.IGNORECASE):
                 entities.append({
                     "text": match.group(),
@@ -415,6 +415,7 @@ class MessageProcessor:
         self.edge_writer = edge_writer
         self.faiss = faiss_mgr
         self.batch_embedder = batch_embedder
+        self._pending: list[tuple[str, int]] = []  # (node_id, embedding idx) waiting for flush
 
     def process_batch(self, messages: list[dict]) -> list[dict]:
         results = []
@@ -451,16 +452,25 @@ class MessageProcessor:
                 logger.error(f"Error processing message {msg.get('id')}: {e}")
                 results.append({"msg_id": msg.get("id"), "error": str(e)})
 
-        # Flush embeddings
+        # Flush embeddings, then actually add them to the index (one vector per node id)
         self.batch_embedder.flush()
+        indexed = set(self.faiss.id_map)
+        for node_id, idx in self._pending:
+            if node_id in indexed:
+                continue
+            try:
+                self.faiss.add(node_id, self.batch_embedder.get(idx))
+                indexed.add(node_id)
+            except IndexError:
+                logger.error(f"Embedding for {node_id} missing after flush")
+        self._pending.clear()
+        self.batch_embedder._completed.clear()
         self.faiss.flush()
 
         return results
 
     def _add_to_faiss(self, node_id: str, text: str):
-        idx = self.batch_embedder.add(text)
-        # We'll get the embedding after flush
-        # For now, store mapping - actual embedding added in flush
+        self._pending.append((node_id, self.batch_embedder.add(text)))
 
 
 class CommunityClassifier:
@@ -500,6 +510,8 @@ async def run_daemon(poll_interval: float = 3.0, batch_size: int = 50, enable_sc
     logger.info("Starting Reflex Brain daemon...")
 
     # Initialize
+    NODES_DIR.mkdir(parents=True, exist_ok=True)
+    EDGES_DIR.mkdir(parents=True, exist_ok=True)
     state = DaemonState.load()
     db_path = Path(os.getenv("HERMES_STATE_DB", "C:/Users/USER/AppData/Local/hermes/state.db"))
 
@@ -527,12 +539,10 @@ async def run_daemon(poll_interval: float = 3.0, batch_size: int = 50, enable_sc
             
             querier = HybridQuerier(
                 store=store,
-                brain_nodes_dir="brain/nodes",
-                brain_edges_dir="brain/edges",
-                brain_faiss_index="brain/brain_index.faiss",
-                brain_faiss_map="brain/brain_nodes_map.pkl",
-                continual_faiss_index="continual_index.faiss",
-                continual_faiss_map="continual_nodes_map.pkl",
+                brain_nodes_dir=str(NODES_DIR),
+                brain_edges_dir=str(EDGES_DIR),
+                brain_faiss_index=str(BRAIN_INDEX),
+                brain_faiss_map=str(BRAIN_NODES_MAP),
             )
             
             web_researcher = WebResearcher(store)
