@@ -18,6 +18,16 @@ class ExtractedEntity:
     end: int
 
 
+def brand_pattern() -> list:
+    """Optional BRAND pattern from REFLEX_BRAND_TERMS (comma separated), kept out of the repo."""
+    import os
+    import re as _re
+    terms = [t.strip() for t in os.getenv("REFLEX_BRAND_TERMS", "").split(",") if t.strip()]
+    if not terms:
+        return []
+    return [r"\b(?:" + "|".join(_re.escape(t).replace(r"\ ", r"\s+") for t in terms) + r")\b"]
+
+
 class EntityExtractor:
     """Extracts entities using spaCy NER + custom regex patterns."""
 
@@ -25,7 +35,6 @@ class EntityExtractor:
     CUSTOM_PATTERNS = [
         (r'\b(?:DIAN|IVA|RUT|NIT|factura\s+electr[oó]nica)\b', 'TAX_CONCEPT', 0.9),
         (r'\b(?:Hermes|MCP|Brain|GraphRAG|FAISS|Louvain)\b', 'TECH_STACK', 0.9),
-        (r'\b(?:Tecnosfera|Avena\s+Cubana|Pop)\b', 'BRAND', 0.9),
         (r'\b(?:Workana|Upwork|Freelancer|Fiverr)\b', 'PLATFORM', 0.8),
         (r'\b(?:Kimi\s*K?3|GLM-?5\.?2|Nemotron|DeepSeek|Qwen)\b', 'MODEL', 0.9),
         (r'\b(?:vLLM|SGLang|TokenSpeed|OpenInterpreter|Prime\s+Agent)\b', 'TOOL', 0.8),
@@ -68,7 +77,8 @@ class EntityExtractor:
             ))
 
         # Custom regex patterns
-        for pattern, label, conf in self.CUSTOM_PATTERNS:
+        brands = [(b, 'BRAND', 0.9) for b in brand_pattern()]
+        for pattern, label, conf in self.CUSTOM_PATTERNS + brands:
             for match in re.finditer(pattern, text, re.IGNORECASE):
                 entities.append(ExtractedEntity(
                     text=match.group(),

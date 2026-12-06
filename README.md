@@ -68,7 +68,7 @@ Reflex Brain is an **agent-agnostic, continual learning memory system** that giv
 pip install reflex-brain
 
 # From source
-git clone https://github.com/jesuscaicedo800/reflex-brain.git
+git clone https://github.com/dokiromboide/reflex-brain.git
 cd reflex-brain
 pip install -e ".[dev]"
 ```
@@ -152,6 +152,7 @@ only nodes/edges marked `origin: hermes_skills` are ever deleted. `--data-dir` d
 | `REFLEX_FAISS_PATH` | `./` | FAISS index directory |
 | `HF_HUB_OFFLINE` | `0` | Set `1` to disable HF Hub requests |
 | `REFLEX_EMBED_MODEL` | `all-MiniLM-L6-v2` | Sentence transformer model |
+| `REFLEX_BRAND_TERMS` | (empty) | Comma-separated brand names tagged as `BRAND` entities (kept out of the code) |
 
 ## Development
 
@@ -190,7 +191,7 @@ reflex-brain/
 
 ## License
 
-MIT © Jesus Caicedo
+MIT
 
 ## Related
 

@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Continual learning brain for AI agents: lessons, skills, memories with evidence-based refinement, rollback, and GraphRAG retrieval. MCP-compatible, agent-agnostic."
 readme = "README.md"
 license = {text = "MIT"}
-authors = [{name = "Jesus Caicedo", email = "jesuscaicedo800@gmail.com"}]
+authors = [{name = "Reflex Brain contributors"}]
 requires-python = ">=3.10"
 classifiers = [
     "Development Status :: 3 - Alpha",

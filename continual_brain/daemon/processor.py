@@ -280,7 +280,6 @@ class EntityExtractor:
     CUSTOM_PATTERNS = [
         (r'\b(?:DIAN|IVA|RUT|NIT|factura\s+electr[oó]nica)\b', 'TAX_CONCEPT'),
         (r'\b(?:Hermes|MCP|Brain|GraphRAG|FAISS|Louvain)\b', 'TECH_STACK'),
-        (r'\b(?:Tecnosfera|Avena\s+Cubana|Pop)\b', 'BRAND'),
         (r'\b(?:Workana|Upwork|Freelancer|Fiverr)\b', 'PLATFORM'),
         (r'\b(?:Kimi\s*K?3|GLM-?5\.?2|Nemotron|DeepSeek|Qwen)\b', 'MODEL'),
         (r'\b(?:vLLM|SGLang|TokenSpeed|OpenInterpreter|Prime\s+Agent)\b', 'TOOL'),
@@ -319,7 +318,9 @@ class EntityExtractor:
             })
 
         # Custom regex patterns
-        for pattern, label in self.CUSTOM_PATTERNS:
+        from continual_brain.core.evidence import brand_pattern
+        brands = [(b, 'BRAND') for b in brand_pattern()]
+        for pattern, label in self.CUSTOM_PATTERNS + brands:
             for match in re.finditer(pattern, text, re.IGNORECASE):
                 entities.append({
                     "text": match.group(),

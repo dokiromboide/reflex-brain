@@ -300,3 +300,17 @@ def test_daemon_batch_actually_fills_the_vector_index(tmp_path, monkeypatch):
     np.testing.assert_allclose(
         index.reconstruct(ids.index("msg_2")), fake_embed(["Hermes message number 2"])[0], rtol=1e-6
     )
+
+
+def test_brand_terms_come_from_env_not_code(monkeypatch):
+    import re
+
+    from continual_brain.core.evidence import brand_pattern
+
+    monkeypatch.delenv("REFLEX_BRAND_TERMS", raising=False)
+    assert brand_pattern() == []
+    monkeypatch.setenv("REFLEX_BRAND_TERMS", "Acme Corp, Foo.Bar")
+    (pattern,) = brand_pattern()
+    assert re.search(pattern, "we met acme  corp today", re.IGNORECASE)
+    assert re.search(pattern, "Foo.Bar launch")
+    assert not re.search(pattern, "FooXBar")
