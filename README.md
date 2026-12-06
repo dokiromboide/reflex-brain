@@ -121,28 +121,22 @@ reflex-brain daemon --poll-interval 3 --batch-size 50
 reflex-brain daemon --daemonize
 ```
 
-## Filling the Graph
+## Keeping the Graph Index Complete
 
-The daemon only adds conversation messages and their entities. To put the rest of your
-setup into the GraphRAG graph (`<data-dir>/brain`) and keep its vector index complete:
+The daemon adds conversation messages and their entities to the GraphRAG graph
+(`<data-dir>/brain`). Two commands keep its vector index in step with the node files:
 
 ```bash
-# Hermes skills -> skill / skill_category / skill_tag nodes + IN_CATEGORY, HAS_TAG, RELATED_SKILL edges
-reflex-brain graph ingest-skills --skills-dir "$HERMES_HOME/skills" --config "$HERMES_HOME/config.yaml"
-
 # Embed nodes missing from brain_index.faiss, drop entries whose node file is gone
 reflex-brain graph sync-index            # add --dry-run to only count
 
-# Read-only report: dangling edges, isolated nodes, index gaps, skills not in the graph
-reflex-brain graph audit --skills-dir "$HERMES_HOME/skills"
-
-# All three in one go
-reflex-brain graph fill --skills-dir "$HERMES_HOME/skills"
+# Read-only report: dangling edges, isolated nodes, index gaps
+reflex-brain graph audit
 ```
 
-All commands are idempotent. Skills removed from disk or disabled in `config.yaml` are pruned;
-only nodes/edges marked `origin: hermes_skills` are ever deleted. `--data-dir` defaults to
-`REFLEX_DATA_DIR`, the same folder the MCP server reads. Back up `brain/` before the first run.
+Existing vectors are kept, never re-embedded. `--data-dir` defaults to `REFLEX_DATA_DIR`,
+the same folder the MCP server reads. Back up `brain/` before the first run. Hermes skills are
+not added to the graph: hermes-skill-search and the skill router already index them.
 
 ## Configuration
 
