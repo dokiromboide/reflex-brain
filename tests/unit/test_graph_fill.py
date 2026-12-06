@@ -176,13 +176,12 @@ def test_daemon_batch_actually_fills_the_vector_index(tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "EDGES_DIR", paths.edges)
 
     class Model:
-        def __init__(self, *_):
-            pass
-
         def encode(self, texts, **_):
             return fake_embed(texts)
 
-    monkeypatch.setattr(proc, "get_sentence_transformers", lambda: Model)
+    import continual_brain.query.brain_querier as bq
+
+    monkeypatch.setattr(bq, "get_embedder", lambda: Model())
 
     class Extractor:
         def extract(self, text):

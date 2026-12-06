@@ -132,31 +132,135 @@ def load_index(paths: BrainPaths) -> tuple[Any, list[str]]:
     return index, ids
 
 
-def _save_index(paths: BrainPaths, index: Any, ids: list[str]) -> None:
+def meta_path(index_path: str | os.PathLike) -> Path:
+    """Sidecar recording which embedding model built the index (``brain_index.meta.json``)."""
+    return Path(index_path).with_suffix(".meta.json")
+
+
+def index_model(index_path: str | os.PathLike) -> str | None:
+    data = _read_json(meta_path(index_path))
+    return data.get("embed_model") if isinstance(data, dict) else None
+
+
+def index_model_problem(index_path: str | os.PathLike, ntotal: int) -> str | None:
+    """Why the saved vectors may not match the model in use, or None when they do.
+
+    Vectors from different models must never share an index (same 384 dims, so nothing fails
+    loudly: search just returns noise). An index without a sidecar predates model tracking.
+    """
+    from continual_brain.query.brain_querier import embed_model_id
+
+    if ntotal == 0:
+        return None
+    built_with, current = index_model(index_path), embed_model_id()
+    if built_with is None:
+        return (f"{index_path} has {ntotal} vectors from an unrecorded embedding model (index built before "
+                f"model tracking); current model is {current!r}. Run `reflex-brain graph sync-index --rebuild`.")
+    if built_with != current:
+        return (f"{index_path} was built with {built_with!r} but the current model is {current!r}. "
+                "Run `reflex-brain graph sync-index --rebuild`, or set REFLEX_EMBED_MODEL back.")
+    return None
+
+
+def _save_index(
+    paths: BrainPaths, index: Any, ids: list[str], index_path: Path | None = None, map_path: Path | None = None
+) -> None:
     import faiss
 
-    fd, tmp = tempfile.mkstemp(prefix=".", suffix=".faiss.tmp", dir=paths.root)
+    index_path, map_path = Path(index_path or paths.index), Path(map_path or paths.map)
+    fd, tmp = tempfile.mkstemp(prefix=".", suffix=".faiss.tmp", dir=index_path.parent)
     os.close(fd)
     try:
         faiss.write_index(index, tmp)
-        os.replace(tmp, paths.index)
+        os.replace(tmp, index_path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
-    fd, tmp = tempfile.mkstemp(prefix=".", suffix=".map.tmp", dir=paths.root)
+    fd, tmp = tempfile.mkstemp(prefix=".", suffix=".map.tmp", dir=map_path.parent)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(ids, handle)
-    os.replace(tmp, paths.map)
+    os.replace(tmp, map_path)
+    from continual_brain.query.brain_querier import embed_model_id
+
+    fd, tmp = tempfile.mkstemp(prefix=".", suffix=".meta.tmp", dir=index_path.parent)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"embed_model": embed_model_id(), "dim": int(index.d)}, handle)
+    os.replace(tmp, meta_path(index_path))
+
+
+def index_lock(index_path: str | os.PathLike, timeout: float = 120.0) -> Any:
+    """Inter-process lock for the graph vector index (daemon, MCP server and CLI share it)."""
+    from filelock import FileLock
+
+    return FileLock(str(index_path) + ".lock", timeout=timeout)
+
+
+def _merge_from_disk(holder: Any, index_path: Path, map_path: Path) -> bool:
+    """Make ``holder`` a superset of the saved index (caller holds the lock). True if it changed."""
+    import faiss
+
+    disk_ids = _read_json(map_path) if index_path.exists() else None
+    mine = list(holder.id_map)
+    if not (isinstance(disk_ids, list) and set(disk_ids) - set(mine)):
+        return False
+    disk_index = faiss.read_index(str(index_path))
+    if disk_index.ntotal != len(disk_ids):
+        raise ValueError(f"{map_path} does not match {index_path}; run `reflex-brain graph sync-index`")
+    known = set(disk_ids)
+    for row, nid in enumerate(mine):
+        if nid not in known:
+            disk_index.add(holder.index.reconstruct(row).reshape(1, -1))
+            disk_ids.append(nid)
+            known.add(nid)
+    holder.index, holder.id_map = disk_index, disk_ids
+    return True
+
+
+def merge_and_save(holder: Any, paths: BrainPaths, index_path: Path | None = None,
+                   map_path: Path | None = None) -> None:
+    """Save ``holder.index``/``holder.id_map`` without losing vectors another process saved meanwhile.
+
+    Under the index lock: if the files on disk hold ids this process does not have, the disk index
+    becomes the base and this process's extra vectors are appended to it (``IndexFlat`` reconstruct).
+    ``holder`` is updated in place so later searches see the merged index. Caller holds no lock.
+    """
+    index_path, map_path = Path(index_path or paths.index), Path(map_path or paths.map)
+    with index_lock(index_path):
+        _merge_from_disk(holder, index_path, map_path)
+        _save_index(paths, holder.index, list(holder.id_map), index_path, map_path)
 
 
 def sync_index(
-    paths: BrainPaths, embed: Embedder | None = None, batch_size: int = 64, dry_run: bool = False
+    paths: BrainPaths, embed: Embedder | None = None, batch_size: int = 64, dry_run: bool = False,
+    rebuild: bool = False,
 ) -> dict[str, Any]:
-    """Add missing nodes to the vector index and drop entries without a node file."""
+    """Add missing nodes to the vector index and drop entries without a node file.
+
+    ``rebuild=True`` discards every stored vector and re-embeds all nodes with the current model
+    (required after changing ``REFLEX_EMBED_MODEL``; refused otherwise to avoid mixing models).
+    """
+    paths.ensure()
+    with index_lock(paths.index):
+        return _sync_index_locked(paths, embed, batch_size, dry_run, rebuild)
+
+
+def _sync_index_locked(
+    paths: BrainPaths, embed: Embedder | None, batch_size: int, dry_run: bool, rebuild: bool = False
+) -> dict[str, Any]:
+    import faiss
     import numpy as np
 
-    paths.ensure()
-    index, ids = load_index(paths)
+    from continual_brain.query.brain_querier import embed_model_id
+
+    if rebuild:
+        index, ids = faiss.IndexFlatIP(EMBED_DIM), list[str]()
+        ids_on_disk = _read_json(paths.map)  # count only: a broken map must not block a rebuild
+        previous = len(ids_on_disk) if isinstance(ids_on_disk, list) else 0
+    else:
+        index, ids = load_index(paths)
+        problem = index_model_problem(paths.index, index.ntotal)
+        if problem and not dry_run:
+            raise ValueError(problem)
     present = {node_path(paths.nodes, nid) for nid, _ in iter_nodes(paths.nodes)}
     keep_rows: list[int] = []
     kept_ids: list[str] = []
@@ -173,18 +277,20 @@ def sync_index(
         if node_path(paths.nodes, nid) not in seen_files
     ]
     report = {
-        "indexed_before": len(ids),
+        "model": embed_model_id(),
+        "rebuild": rebuild,
+        "indexed_before": previous if rebuild else len(ids),
         "removed": len(ids) - len(kept_ids),
         "added": len(missing),
         "indexed_after": len(kept_ids) + len(missing),
         "dry_run": dry_run,
     }
-    if dry_run or (not missing and len(kept_ids) == len(ids)):
+    if not rebuild:
+        report["model_problem"] = index_model_problem(paths.index, index.ntotal)
+    if dry_run or (not rebuild and not missing and len(kept_ids) == len(ids)):
         return report
 
     if len(kept_ids) != len(ids):  # rebuild from the kept vectors (IndexFlat supports reconstruct)
-        import faiss
-
         vectors = (
             np.stack([index.reconstruct(r) for r in keep_rows])
             if keep_rows
@@ -249,6 +355,8 @@ def audit(paths: BrainPaths) -> dict[str, Any]:
                 "duplicate_index_entries": len(ids) - len(set(ids)),
             }
         )
+        report["index_model"] = index_model(paths.index)
+        report["model_problem"] = index_model_problem(paths.index, len(ids))
     except (ValueError, ImportError) as exc:
         report["index_error"] = str(exc)
     return report

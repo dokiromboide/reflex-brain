@@ -104,8 +104,9 @@ class ContinualQuerier:
 
     async def _ensure_index(self, force=False):
         async with self._index_lock:
+            from continual_brain.query.brain_querier import embed_model_name
             generation = [self.store.db_path, await self.store.content_revision(),
-                          os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2"), 1]
+                          embed_model_name(), 1]
             if not force and self.faiss.generation == generation:
                 return
             async with self.store.transaction():

@@ -166,8 +166,8 @@ class BatchEmbedder:
             return
 
         texts = [t for t, _ in self._pending]
-        embedder = get_sentence_transformers()(os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2"))
-        embeddings = embedder.encode(texts, batch_size=len(texts), show_progress_bar=False)
+        from continual_brain.query.brain_querier import get_embedder  # shared, loaded once, normalised
+        embeddings = get_embedder().encode(texts, batch_size=len(texts), show_progress_bar=False)
 
         for (_, idx), emb in zip(self._pending, embeddings):
             self._completed.append((idx, emb))
@@ -201,6 +201,10 @@ class FAISSManager:
             if not isinstance(self.id_map, list) or len(self.id_map) != self.index.ntotal:
                 raise ValueError(f"{self.map_path} does not match {self.index_path}; "
                                  "run `reflex-brain graph sync-index` or rebuild the index")
+            from continual_brain.graph.fill import index_model_problem
+            problem = index_model_problem(self.index_path, self.index.ntotal)
+            if problem:  # never append vectors of another model to this index
+                raise ValueError(problem)
             logger.info(f"Loaded FAISS index: {self.index.ntotal} vectors")
         else:
             self.index = get_faiss().IndexFlatIP(EMBED_DIM)
@@ -208,12 +212,9 @@ class FAISSManager:
             logger.info("Created new FAISS index")
 
     def save(self):
-        get_faiss().write_index(self.index, str(self.index_path))
-        import json
-        tmp = self.map_path.with_suffix(self.map_path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.id_map, f)
-        tmp.replace(self.map_path)
+        """Merge with what other processes (MCP server, CLI) saved meanwhile, then write atomically."""
+        from continual_brain.graph.fill import BrainPaths, merge_and_save
+        merge_and_save(self, BrainPaths(Path(self.index_path).parent), Path(self.index_path), Path(self.map_path))
 
     def add(self, node_id: str, embedding):
         import numpy as np

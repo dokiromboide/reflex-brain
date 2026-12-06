@@ -138,6 +138,30 @@ Existing vectors are kept, never re-embedded. `--data-dir` defaults to `REFLEX_D
 the same folder the MCP server reads. Back up `brain/` before the first run. Hermes skills are
 not added to the graph: hermes-skill-search and the skill router already index them.
 
+A fresh clone starts with an empty graph: nodes, edges and indexes are local data, never part
+of the repository.
+
+### Embedding model
+
+The default model is `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (50+ languages,
+384 dimensions). Vectors are always L2-normalised. `brain/brain_index.meta.json` records which
+model built the graph index; `sync-index`, the daemon and `reflex_status` refuse or warn when it
+differs from the model in use, because vectors of two models must never share an index.
+
+Upgrading an existing installation (index built with the previous default, `all-MiniLM-L6-v2`):
+
+```bash
+# 1. stop the daemon and the MCP server; back up <data-dir>/brain
+# 2. re-embed every graph node with the new model
+reflex-brain graph sync-index --rebuild
+# 3. rebuild topic clusters (their centroids come from the old vectors)
+reflex-brain topics build
+# 4. restart; the lessons/memories index rebuilds itself on the next query
+```
+
+Set the same `REFLEX_EMBED_MODEL` (name or local path) for the MCP server, daemon and CLI. To
+keep the previous model instead, set `REFLEX_EMBED_MODEL=all-MiniLM-L6-v2` everywhere.
+
 ## Configuration
 
 | Env Var | Default | Description |
@@ -145,7 +169,7 @@ not added to the graph: hermes-skill-search and the skill router already index t
 | `REFLEX_DB_PATH` | `./continual.db` | SQLite database path |
 | `REFLEX_FAISS_PATH` | `./` | FAISS index directory |
 | `HF_HUB_OFFLINE` | `0` | Set `1` to disable HF Hub requests |
-| `REFLEX_EMBED_MODEL` | `all-MiniLM-L6-v2` | Sentence transformer model |
+| `REFLEX_EMBED_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Sentence transformer model (name or local path); same value in every process |
 | `REFLEX_BRAND_TERMS` | (empty) | Comma-separated brand names tagged as `BRAND` entities (kept out of the code) |
 
 ## Development

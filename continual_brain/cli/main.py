@@ -647,12 +647,18 @@ def graph_sync_index(
     data_dir: str = typer.Option(None, "--data-dir", help="Data dir (default REFLEX_DATA_DIR)"),
     batch_size: int = typer.Option(64, "--batch-size"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Only count what would change"),
+    rebuild: bool = typer.Option(False, "--rebuild", help="Re-embed every node with the current model "
+                                 "(required after changing REFLEX_EMBED_MODEL)"),
 ):
     """Embed graph nodes missing from brain_index.faiss and drop entries whose node file is gone."""
     import json as _json
     from continual_brain.graph.fill import BrainPaths, sync_index
-    result = sync_index(BrainPaths.from_data_dir(data_dir or _default_data_dir()), batch_size=batch_size,
-                        dry_run=dry_run)
+    try:
+        result = sync_index(BrainPaths.from_data_dir(data_dir or _default_data_dir()), batch_size=batch_size,
+                            dry_run=dry_run, rebuild=rebuild)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]", soft_wrap=True)
+        raise typer.Exit(2) from None
     console.print_json(_json.dumps(result, ensure_ascii=False))
 
 

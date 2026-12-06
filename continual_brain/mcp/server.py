@@ -66,6 +66,17 @@ def _get_querier():
     return _querier
 
 
+def _embedding_status() -> dict:
+    """Model in use vs the model that built the graph index (no model is loaded)."""
+    from continual_brain.graph.fill import index_model, index_model_problem
+    from continual_brain.query.brain_querier import embed_model_id, embed_model_name
+    root = Path(os.getenv("REFLEX_FAISS_PATH", str(data_dir()))).expanduser()
+    index_path = Path(os.getenv("REFLEX_BRAIN_FAISS", str(root / "brain/brain_index.faiss")))
+    ntotal = _querier.brain_faiss.index.ntotal if _querier is not None else (1 if index_path.exists() else 0)
+    return {"model": embed_model_name(), "model_id": embed_model_id(), "graph_index_model": index_model(index_path),
+            "problem": index_model_problem(index_path, ntotal)}
+
+
 class _LazyQuerier:
     """Defers building the HybridQuerier (FAISS + 66 MB index) until the scheduler really queries."""
 
@@ -555,7 +566,8 @@ async def dispatch(name, args):
                 "indexing": "automatic on query; SQLite is authoritative",
                 "scheduler": _scheduler.get_stats() if _scheduler else {"scheduler_running": False},
                 "warmup": dict(_warmup),
-                "topics": topic_service.status_summary(topic_service.get_index(data_dir()))}
+                "topics": topic_service.status_summary(topic_service.get_index(data_dir())),
+                "embedding": _embedding_status()}
     scheduler = _get_scheduler()
     if name == "reflex_scheduler_add_task":
         task = scheduler.add_task(ResearchTask(**args))

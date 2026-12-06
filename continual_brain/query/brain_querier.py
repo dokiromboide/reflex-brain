@@ -32,15 +32,40 @@ def get_nlp():
 _embedder_lock = threading.Lock()
 
 
+# Multilingual (50+ languages, Spanish included), 384-dim like the previous all-MiniLM-L6-v2 default.
+DEFAULT_EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+
+def embed_model_name() -> str:
+    """Embedding model in use: REFLEX_EMBED_MODEL (name or local path) or the default."""
+    return os.getenv("REFLEX_EMBED_MODEL") or DEFAULT_EMBED_MODEL
+
+
+def embed_model_id(name: str | None = None) -> str:
+    """Comparable identity of a model name or local path (last path component, lower-case)."""
+    # Split on both separators: os.path.basename ignores "\" on POSIX (Windows-style paths).
+    return str(name or embed_model_name()).rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
 def get_embedder():
-    """Process-wide SentenceTransformer, shared with the continual querier (loaded once)."""
+    """Process-wide SentenceTransformer, shared by every querier, the daemon and the CLI (loaded once).
+
+    Vectors are always L2-normalised (a ``Normalize`` module is appended when the model lacks
+    one, as paraphrase-* models do), so inner-product FAISS scores are cosine similarities.
+    """
     global _embedder
     if _embedder is None:
         with _embedder_lock:
             if _embedder is None:
                 from sentence_transformers import SentenceTransformer
-                model_name = os.getenv("REFLEX_EMBED_MODEL", "all-MiniLM-L6-v2")
-                _embedder = SentenceTransformer(model_name)
+                try:  # sentence-transformers >= 6 moved the module classes
+                    from sentence_transformers.sentence_transformer.modules import Normalize
+                except ImportError:
+                    from sentence_transformers.models import Normalize
+                model = SentenceTransformer(embed_model_name())
+                if not any(isinstance(module, Normalize) for module in model):
+                    model.append(Normalize())
+                _embedder = model
     return _embedder
 
 def get_faiss():
