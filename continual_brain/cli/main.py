@@ -637,5 +637,89 @@ def topics_show(topic: str, data_dir: str = typer.Option(None, "--data-dir")):
     console.print_json(_json.dumps(res, ensure_ascii=False))
 
 
+# GraphRAG graph sub-commands
+graph_app = typer.Typer(help="Fill and audit the GraphRAG graph (<data-dir>/brain)")
+app.add_typer(graph_app, name="graph")
+
+
+def _hermes_home() -> str | None:
+    import os
+    return os.getenv("HERMES_HOME")
+
+
+def _skills_args(skills_dir: str | None, config: str | None) -> tuple[str | None, list[str]]:
+    import os
+    from continual_brain.graph.fill import read_disabled
+    home = _hermes_home()
+    skills_dir = skills_dir or (os.path.join(home, "skills") if home else None)
+    config = config or (os.path.join(home, "config.yaml") if home else None)
+    return skills_dir, read_disabled(config)
+
+
+@graph_app.command("ingest-skills")
+def graph_ingest_skills(
+    skills_dir: str = typer.Option(None, "--skills-dir", help="Hermes skills folder (default $HERMES_HOME/skills)"),
+    config: str = typer.Option(None, "--config", help="Hermes config.yaml for skills.disabled (default $HERMES_HOME/config.yaml)"),
+    data_dir: str = typer.Option(None, "--data-dir", help="Data dir (default REFLEX_DATA_DIR)"),
+):
+    """Add every Hermes SKILL.md to the graph as skill/category/tag nodes (idempotent, prunes removed skills)."""
+    import json as _json
+    from continual_brain.graph.fill import BrainPaths, ingest_skills
+    skills_dir, disabled = _skills_args(skills_dir, config)
+    if not skills_dir:
+        console.print("[red]Pass --skills-dir or set HERMES_HOME[/red]")
+        raise typer.Exit(2)
+    result = ingest_skills(BrainPaths.from_data_dir(data_dir or _default_data_dir()), skills_dir, disabled)
+    console.print_json(_json.dumps(result, ensure_ascii=False))
+
+
+@graph_app.command("sync-index")
+def graph_sync_index(
+    data_dir: str = typer.Option(None, "--data-dir", help="Data dir (default REFLEX_DATA_DIR)"),
+    batch_size: int = typer.Option(64, "--batch-size"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only count what would change"),
+):
+    """Embed graph nodes missing from brain_index.faiss and drop entries whose node file is gone."""
+    import json as _json
+    from continual_brain.graph.fill import BrainPaths, sync_index
+    result = sync_index(BrainPaths.from_data_dir(data_dir or _default_data_dir()), batch_size=batch_size,
+                        dry_run=dry_run)
+    console.print_json(_json.dumps(result, ensure_ascii=False))
+
+
+@graph_app.command("audit")
+def graph_audit(
+    data_dir: str = typer.Option(None, "--data-dir", help="Data dir (default REFLEX_DATA_DIR)"),
+    skills_dir: str = typer.Option(None, "--skills-dir", help="Also report Hermes skills missing from the graph"),
+    config: str = typer.Option(None, "--config"),
+):
+    """Report dangling edges, isolated nodes, index gaps and skills not in the graph (read-only)."""
+    import json as _json
+    from continual_brain.graph.fill import BrainPaths, audit
+    skills_dir, disabled = _skills_args(skills_dir, config)
+    result = audit(BrainPaths.from_data_dir(data_dir or _default_data_dir()), skills_dir, disabled)
+    console.print_json(_json.dumps(result, ensure_ascii=False))
+
+
+@graph_app.command("fill")
+def graph_fill(
+    skills_dir: str = typer.Option(None, "--skills-dir", help="Hermes skills folder (default $HERMES_HOME/skills)"),
+    config: str = typer.Option(None, "--config"),
+    data_dir: str = typer.Option(None, "--data-dir", help="Data dir (default REFLEX_DATA_DIR)"),
+    batch_size: int = typer.Option(64, "--batch-size"),
+):
+    """ingest-skills (when a skills folder is known) + sync-index, then print the audit."""
+    import json as _json
+    from continual_brain.graph.fill import BrainPaths, audit, ingest_skills, sync_index
+    paths = BrainPaths.from_data_dir(data_dir or _default_data_dir())
+    skills_dir, disabled = _skills_args(skills_dir, config)
+    result = {}
+    if skills_dir:
+        result["skills"] = ingest_skills(paths, skills_dir, disabled)
+    result["index"] = sync_index(paths, batch_size=batch_size)
+    result["audit"] = audit(paths, skills_dir, disabled)
+    console.print_json(_json.dumps(result, ensure_ascii=False))
+
+
 if __name__ == "__main__":
     app()
